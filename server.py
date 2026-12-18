@@ -14,6 +14,9 @@ import ssl
 import concurrent.futures
 import traceback
 import shutil
+import threading
+
+_REFRESH_LOCK = threading.Lock()
 
 try:
     from py_vapid import Vapid, utils as vapid_utils
@@ -161,7 +164,8 @@ def decode_google_news_url(url):
 
 
 # Use /tmp for writing data on Vercel as the deployment root is read-only
-if os.environ.get('VERCEL') or not os.access(os.getcwd(), os.W_OK):
+# Only redirect to /tmp when running in a genuine Linux serverless environment (non-Windows)
+if (os.environ.get('VERCEL') or not os.access(os.getcwd(), os.W_OK)) and os.name != 'nt':
     DATA_DIR = '/tmp'
 else:
     DATA_DIR = os.path.join(os.getcwd(), 'data')
@@ -399,7 +403,7 @@ def fetch_feed(source):
         )
         
         # Use unverified SSL context to bypass SSL certification errors on Windows
-        kwargs = {'timeout': 6}
+        kwargs = {'timeout': 2.5}
         if ssl_context:
             kwargs['context'] = ssl_context
             
@@ -588,12 +592,15 @@ def get_filtered_articles(grounded_time_str, max_hours=24.0):
     # Fetch RSS feeds concurrently to prevent slow sequential timeouts
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(SOURCES)) as executor:
         future_to_src = {executor.submit(fetch_feed, src): src for src in SOURCES}
-        for future in concurrent.futures.as_completed(future_to_src):
-            try:
-                all_articles.extend(future.result())
-            except Exception as e:
-                src = future_to_src[future]
-                print(f"Error in parallel fetch of {src['name']}: {e}")
+        try:
+            for future in concurrent.futures.as_completed(future_to_src, timeout=7):
+                try:
+                    all_articles.extend(future.result())
+                except Exception as e:
+                    src = future_to_src[future]
+                    print(f"Error in parallel fetch of {src['name']}: {e}")
+        except concurrent.futures.TimeoutError:
+            print("[RSS] Parallel feed fetch hit 7s cap; proceeding with collected articles.")
 
     filtered = []
     seen_keys = set()
@@ -624,7 +631,7 @@ def get_filtered_articles(grounded_time_str, max_hours=24.0):
         if not art.get('content') or len((art.get('content') or '').strip()) < 120
     ]
     if thin_content_articles:
-        to_scrape = thin_content_articles[:20]
+        to_scrape = thin_content_articles[:10]
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(to_scrape), 10)) as executor:
             list(executor.map(scrape_article_description, to_scrape))
 
@@ -1237,7 +1244,7 @@ def _validate_brief_minmax(brief_text, min_words=130, max_words=220):
     trimmed = " ".join(brief_text.strip().split()[:max_words])
     return trimmed, max_words, True
 
-def generate_story_brief(story, ssl_ctx, hf_token="", groq_api_key="", gemini_api_key=""):
+def generate_story_brief(story, ssl_ctx, hf_token="", groq_api_key="", gemini_api_key="", use_llm=True):
     # Combine content from all clustered sources so Gemini has full context
     all_contents = []
     for s in story.get('sources', []):
@@ -1253,8 +1260,11 @@ def generate_story_brief(story, ssl_ctx, hf_token="", groq_api_key="", gemini_ap
     story_label = story.get('story_id', 'unknown')
     
     try:
-        from news_summarizer import generate_deep_dive_brief
-        deep_dive = generate_deep_dive_brief(combined_content, title=primary_headline, gemini_key=gemini_api_key)
+        from news_summarizer import generate_deep_dive_brief, _structured_fallback
+        if use_llm:
+            deep_dive = generate_deep_dive_brief(combined_content, title=primary_headline, gemini_key=gemini_api_key)
+        else:
+            deep_dive = _structured_fallback(combined_content, title=primary_headline)
         if isinstance(deep_dive, dict):
             brief_bullets = deep_dive.get("brief", [])
             wim_bullets = deep_dive.get("why_it_matters", [])
@@ -1583,6 +1593,15 @@ def run_hourly_pipeline(grounded_time=None, send_push=True):
     
     # 1. Fetch articles from past 24 hours to support 1hour, homepage, and category feeds
     raw_articles_24h = get_filtered_articles(grounded_time, max_hours=24.0)
+    if not raw_articles_24h:
+        print("[HOURLY CRON] No articles fetched; preserving existing briefings.")
+        return {
+            "success": False,
+            "error": "No articles fetched from RSS feeds",
+            "articlesCount": 0,
+            "stories": [],
+            "timestamp": grounded_time
+        }
 
     # 1-hour candidate filter
     now_ref = parse_iso(grounded_time) or datetime.now(timezone.utc)
@@ -1628,10 +1647,38 @@ def run_hourly_pipeline(grounded_time=None, send_push=True):
     gemini_api_key = os.environ.get('GEMINI_API_KEY', '')
 
     brief_cache = {}
+    # Reuse existing valid briefs for matching story_ids to avoid redundant Gemini calls
+    try:
+        prev_global_path = os.path.join(BRIEFINGS_DIR, "latest_global.json")
+        prev_data = None
+        if os.path.exists(prev_global_path):
+            with open(prev_global_path, "r", encoding="utf-8") as pf:
+                prev_data = json.load(pf)
+        if not prev_data:
+            prev_data = kv_get("briefing_global")
+        if isinstance(prev_data, dict):
+            for ps in prev_data.get("stories", []):
+                sid = ps.get("story_id")
+                if sid and (ps.get("brief_word_count", 0) >= 20 or len(ps.get("brief", "").split()) >= 20):
+                    brief_cache[sid] = {
+                        "brief_bullets": ps.get("brief_bullets", []),
+                        "why_it_matters_bullets": ps.get("why_it_matters_bullets", []),
+                        "brief": ps.get("brief", ""),
+                        "brief_word_count": ps.get("brief_word_count", len(ps.get("brief", "").split()))
+                    }
+    except Exception:
+        pass
+
+    # Only run Gemini LLM on top 20 uncached priority stories per run; use instant structured fallback for the rest
+    uncached_stories = [st for st in priority_stories_map.values() if st["story_id"] not in brief_cache]
+    llm_story_ids = {st["story_id"] for st in (one_h_candidates + hp_candidates) if st["story_id"] not in brief_cache}
+    if len(llm_story_ids) > 20:
+        llm_story_ids = set(list(llm_story_ids)[:20])
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         fut_map = {
-            pool.submit(generate_story_brief, story, ssl_context, HF_API_TOKEN, groq_api_key, gemini_api_key): story
-            for story in priority_stories_map.values()
+            pool.submit(generate_story_brief, story, ssl_context, HF_API_TOKEN, groq_api_key, gemini_api_key, story["story_id"] in llm_story_ids): story
+            for story in uncached_stories
         }
         for future in concurrent.futures.as_completed(fut_map):
             story = fut_map[future]
@@ -1737,6 +1784,8 @@ def run_hourly_pipeline(grounded_time=None, send_push=True):
 
     # Persist all feeds to local files and Upstash KV
     def save_briefing(name, data_obj):
+        if not data_obj.get("stories") and name != "1hour":
+            return
         p = os.path.join(BRIEFINGS_DIR, f"latest_{name}.json")
         try:
             with open(p, "w", encoding="utf-8") as f:
@@ -1796,7 +1845,8 @@ class NewsBriefingHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
         self.send_header('Access-Control-Allow-Headers', 'Content-Type, x-api-key')
-        self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+        if not getattr(self, '_cache_control_set', False):
+            self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
         super().end_headers()
 
     def do_OPTIONS(self):
@@ -1806,11 +1856,16 @@ class NewsBriefingHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         print(f"[{self.log_date_time_string()}] {format % args}")
 
-    def send_json(self, data, status=200):
+    def send_json(self, data, status=200, cache_control=None):
         self.send_response(status)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         response_bytes = json.dumps(data, ensure_ascii=False).encode('utf-8')
         self.send_header('Content-Length', str(len(response_bytes)))
+        if cache_control:
+            self.send_header('Cache-Control', cache_control)
+            self._cache_control_set = True
+        else:
+            self._cache_control_set = False
         self.end_headers()
         self.wfile.write(response_bytes)
 
@@ -1855,6 +1910,14 @@ class NewsBriefingHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({"publicKey": pub_key})
         elif path == '/api/world-cup':
             self.send_json(fetch_world_cup_schedule())
+        elif path == '/api/cron-hourly':
+            auth_header = self.headers.get('Authorization', '')
+            cron_secret = os.environ.get('CRON_SECRET', '').strip()
+            if cron_secret and auth_header != f"Bearer {cron_secret}":
+                self.send_json({"error": "Unauthorized"}, 401)
+                return
+            result = run_hourly_pipeline(send_push=True)
+            self.send_json(result)
         elif path == '/api/latest-brief':
             category = query.get('category', ['global'])[0].lower()
             data = None
@@ -1904,6 +1967,42 @@ class NewsBriefingHandler(http.server.SimpleHTTPRequestHandler):
                     except Exception as e:
                         print(f"Error reading global fallback: {e}")
 
+            if category in ('1hour', 'homepage', 'global'):
+                data_ts = data.get("timestamp") if isinstance(data, dict) else None
+                data_dt = parse_iso(data_ts) if data_ts else None
+                is_stale = True
+                if data_dt:
+                    if data_dt.tzinfo is None:
+                        data_dt = data_dt.replace(tzinfo=timezone.utc)
+                    is_stale = (datetime.now(timezone.utc) - data_dt).total_seconds() > 7200
+                if is_stale or not stories:
+                    with _REFRESH_LOCK:
+                        fresh_path = os.path.join(BRIEFINGS_DIR, f"latest_{category}.json")
+                        still_stale = True
+                        if os.path.exists(fresh_path):
+                            try:
+                                with open(fresh_path, "r", encoding="utf-8") as ff:
+                                    cand = json.load(ff)
+                                cand_dt = parse_iso(cand.get("timestamp")) if isinstance(cand, dict) else None
+                                if cand_dt:
+                                    if cand_dt.tzinfo is None:
+                                        cand_dt = cand_dt.replace(tzinfo=timezone.utc)
+                                    if (datetime.now(timezone.utc) - cand_dt).total_seconds() <= 7200 and cand.get("stories"):
+                                        data = cand
+                                        still_stale = False
+                            except Exception:
+                                pass
+                        if still_stale:
+                            try:
+                                run_hourly_pipeline(send_push=False)
+                                if os.path.exists(fresh_path):
+                                    with open(fresh_path, "r", encoding="utf-8") as ff:
+                                        refreshed = json.load(ff)
+                                    if isinstance(refreshed, dict) and refreshed.get("stories") is not None:
+                                        data = refreshed
+                            except Exception as ref_err:
+                                print(f"[AUTO-REFRESH] Error refreshing {category}: {ref_err}")
+
             if data and isinstance(data, dict):
                 # Ensure homepage, 1hour (latest), and individual categories are capped to top 20 most important stories,
                 # while 'global' ("All") retains all news articles across all categories
@@ -1913,7 +2012,14 @@ class NewsBriefingHandler(http.server.SimpleHTTPRequestHandler):
                     st.sort(key=lambda s: (s.get("source_count", 1), s.get("combined_score", 0)), reverse=True)
                     data['stories'] = st[:20]
                     data['articlesCount'] = len(data['stories'])
-                self.send_json(data)
+                cc = None
+                dt_check = parse_iso(data.get('timestamp')) if data.get('timestamp') else None
+                if dt_check:
+                    if dt_check.tzinfo is None:
+                        dt_check = dt_check.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - dt_check).total_seconds() <= 7200 and data.get('stories'):
+                        cc = 'public, s-maxage=900, stale-while-revalidate=3600'
+                self.send_json(data, cache_control=cc)
             else:
                 self.send_json({"error": f"Latest briefing for category {category} not found"}, 404)
         # Deleted: /api/story-of-the-day endpoint

@@ -93,7 +93,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (activeTab === 'latest') {
     loadLatest1Hour();
     // Also warm global in background
-    fetch(`/api/latest-brief?category=global&t=${Date.now()}`)
+    fetch(`/api/latest-brief?category=global`)
       .then(r => r.ok ? r.json() : null)
       .then(gBrief => {
         if (gBrief && Array.isArray(gBrief.stories) && gBrief.stories.length > 0) {
@@ -111,7 +111,7 @@ document.addEventListener('DOMContentLoaded', () => {
         loadLatest1Hour();
       } else {
         // Pre-warm full 24h global stories in background for instant category browsing and complete feed
-        fetch(`/api/latest-brief?category=global&t=${Date.now()}`)
+        fetch(`/api/latest-brief?category=global`)
           .then(r => r.ok ? r.json() : null)
           .then(gBrief => {
             if (gBrief && Array.isArray(gBrief.stories) && gBrief.stories.length > 0) {
@@ -169,7 +169,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       // Also refresh global stories so Filtered Feed and View All counts update
-      fetch(`/api/latest-brief?category=global&t=${Date.now()}`)
+      fetch(`/api/latest-brief?category=global`)
         .then(r => r.ok ? r.json() : null)
         .then(gBrief => {
           if (gBrief && Array.isArray(gBrief.stories) && gBrief.stories.length > 0) {
@@ -477,13 +477,43 @@ async function fetchWikiIntel() {
   wikiOtdCard.style.display = 'flex';
 }
 
+function isBriefStale(brief) {
+  if (!brief || !brief.timestamp) return true;
+  const ts = Date.parse(brief.timestamp);
+  if (Number.isNaN(ts)) return true;
+  return (Date.now() - ts) > 2 * 60 * 60 * 1000;
+}
+
+async function refreshIfStaleInBackground(brief) {
+  if (!isBriefStale(brief) || window._bgRefreshInFlight) return;
+  window._bgRefreshInFlight = true;
+  try {
+    const res = await fetch('/api/refresh-latest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }
+    });
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload && payload.success) {
+        categoryBriefCache = {};
+        if (activeTab === 'latest') await loadLatest1Hour(false);
+        else if (activeTab === 'homepage') await loadLatestBrief('homepage');
+        else if (activeTab === 'reader') await switchReaderCategory(activeCategory);
+      }
+    }
+  } catch (err) {
+    console.warn('Background staleness refresh skipped:', err);
+  } finally {
+    window._bgRefreshInFlight = false;
+  }
+}
 // ─── LOAD LATEST BRIEF ────────────────────────────────────────
 async function loadLatestBrief(category) {
   setLoadingState(true, 'Loading latest briefing...');
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(`/api/latest-brief?category=${category}&t=${Date.now()}`, {
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    const res = await fetch(`/api/latest-brief?category=${category}`, {
       signal: controller.signal
     });
     clearTimeout(timeout);
@@ -497,6 +527,7 @@ async function loadLatestBrief(category) {
     currentBriefing = brief;
     renderBriefing(brief);
     switchTab(activeTab);
+    refreshIfStaleInBackground(brief);
     return true;
   } catch (err) {
     console.error('Error loading latest brief:', err);
@@ -702,8 +733,8 @@ async function loadLatest1Hour(refreshLive = false) {
 
     if (!data || !data.stories) {
       const cacheController = new AbortController();
-      const cacheTimeout = setTimeout(() => cacheController.abort(), 8000);
-      const res = await fetch(`/api/latest-brief?category=1hour&t=${Date.now()}`, {
+      const cacheTimeout = setTimeout(() => cacheController.abort(), 25000);
+      const res = await fetch(`/api/latest-brief?category=1hour`, {
         signal: cacheController.signal
       });
       clearTimeout(cacheTimeout);
@@ -715,6 +746,7 @@ async function loadLatest1Hour(refreshLive = false) {
       window._latest1HourData = data;
       currentBriefing = data;
       renderLatestView(data);
+      refreshIfStaleInBackground(data);
       // Also update right sidebar with fresh stories
       if (data.stories.length > 0) {
         renderRightSidebarArticles(data.stories);
@@ -1013,8 +1045,8 @@ async function switchReaderCategory(category) {
   // 3. Asynchronously fetch category feed from server
   try {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(`/api/latest-brief?category=${catKey}&t=${Date.now()}`, {
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    const res = await fetch(`/api/latest-brief?category=${catKey}`, {
       signal: controller.signal
     });
     clearTimeout(timeout);

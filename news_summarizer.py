@@ -14,6 +14,10 @@ WHITESPACE_RE = re.compile(r'\s+')
 # Simple in-memory cache to prevent duplicate Gemini calls
 SUMMARY_CACHE = {}
 
+# Circuit breaker for Gemini API when quota is exhausted (429)
+GEMINI_QUOTA_COOLDOWN_UNTIL = 0
+DEAD_MODELS = set()
+
 def _clean_rss_artifacts(text):
     if not text:
         return ''
@@ -243,6 +247,10 @@ def _structured_fallback(text, title=""):
 
 
 def _call_gemini_api(text, title="", gemini_key=""):
+    global GEMINI_QUOTA_COOLDOWN_UNTIL
+    # If Gemini quota previously failed with 429, skip calling until cooldown expires
+    if time.time() < GEMINI_QUOTA_COOLDOWN_UNTIL:
+        return None
     api_key = gemini_key or os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
         dotenv_path = os.path.join(os.path.dirname(__file__), '.env')
@@ -301,11 +309,13 @@ Respond ONLY with valid JSON in this exact structure:
     ]
 
     for model_name in candidate_models:
+        if model_name in DEAD_MODELS:
+            continue
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         req = urllib.request.Request(url, data=data, headers=headers, method='POST')
         for attempt in range(2):
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                with urllib.request.urlopen(req, timeout=8) as resp:
                     resp_data = json.loads(resp.read().decode('utf-8'))
                     candidates = resp_data.get('candidates', [])
                     if candidates:
@@ -343,7 +353,14 @@ Respond ONLY with valid JSON in this exact structure:
                 try: err_body = e.read().decode('utf-8')
                 except: pass
                 print(f"[GEMINI] HTTPError {e.code} for {model_name}: {err_body[:200]}")
-                if e.code in (429, 503) and attempt == 0:
+                if e.code in (400, 404):
+                    DEAD_MODELS.add(model_name)
+                    break
+                if e.code == 429:
+                    # Trip circuit breaker for 5 minutes and stop trying other models for this story
+                    GEMINI_QUOTA_COOLDOWN_UNTIL = time.time() + 300
+                    return None
+                if e.code == 503 and attempt == 0:
                     time.sleep(1.0)
                     continue
                 break
